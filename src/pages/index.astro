@@ -1,203 +1,40 @@
----
-import Layout from '../layouts/Layout.astro';
-import TerminalHeader from '../components/TerminalHeader.astro';
-import TerminalSidebar from '../components/TerminalSidebar.astro';
-import TerminalFooter from '../components/TerminalFooter.astro';
-import WelcomeBanner from '../components/WelcomeBanner.astro';
-import { execSync } from 'node:child_process';
-import { Client } from '@notionhq/client';
-import type { ProjectEntry } from '../scripts/terminal';
-
-// Notion SDK v5 renamed `databases.query` to `dataSources.query`.
-// Accept either env var name so existing deployments keep working.
-const notionDataSourceId =
-  import.meta.env.NOTION_DATA_SOURCE_ID || import.meta.env.NOTION_DATABASE_ID;
-const notionConnected = !!(import.meta.env.NOTION_API_KEY && notionDataSourceId);
-
-let notionProjects: ProjectEntry[] = [];
-
-if (notionConnected) {
-  try {
-    const notion = new Client({ auth: import.meta.env.NOTION_API_KEY });
-    const response = await notion.dataSources.query({
-      data_source_id: notionDataSourceId,
-    });
-    notionProjects = response.results.map((page: any) => {
-      const nameProp = Object.values(page.properties).find(
-        (p: any) => p.type === 'title',
-      ) as any;
-      const descProp = Object.values(page.properties).find(
-        (p: any) => p.type === 'rich_text',
-      ) as any;
-      const urlProp = Object.values(page.properties).find(
-        (p: any) => p.type === 'url',
-      ) as any;
-      const fileProp = Object.values(page.properties).find(
-        (p: any) => p.type === 'files',
-      ) as any;
-
-      let finalUrl = '#';
-      if (fileProp?.files?.length > 0) {
-        const f = fileProp.files[0];
-        finalUrl = f.file ? f.file.url : f.external ? f.external.url : '#';
-      } else if (urlProp?.url) {
-        finalUrl = urlProp.url;
-      }
-
-      return {
-        id: page.id,
-        title: nameProp?.title[0]?.plain_text || 'Untitled_Log',
-        description: descProp?.rich_text[0]?.plain_text || 'No intel available.',
-        url: finalUrl,
-      };
-    });
-  } catch (error) {
-    console.error('Notion Connection Error:', error);
-  }
-}
-
-// Public GitHub repos, pulled at build time so the directory stays current
-// without a CMS. Unauthenticated: 60 req/hour per IP is plenty for a build,
-// and private repos simply never appear.
-const GITHUB_USER = 'TBLopez';
-/** Only the fields the directory listing reads. */
-interface Repo {
-  id: number;
-  name: string;
-  description: string | null;
-  homepage: string | null;
-  html_url: string;
-  language: string | null;
-  fork: boolean;
-  archived: boolean;
-  pushed_at: string | null;
-}
-// Anonymous requests are capped at 60/hour per IP, which a few rebuilds can
-// burn through. Set GITHUB_TOKEN to lift that to 5,000/hour; the token is only
-// ever used as a request header and never reaches the page.
-const githubToken = import.meta.env.GITHUB_TOKEN || process.env.GITHUB_TOKEN;
-let repoProjects: ProjectEntry[] = [];
-try {
-  const response = await fetch(
-    `https://api.github.com/users/${GITHUB_USER}/repos?per_page=100&sort=pushed&direction=desc`,
-    {
-      headers: {
-        accept: 'application/vnd.github+json',
-        'user-agent': 'tonykl-portfolio-build',
-        ...(githubToken ? { authorization: `Bearer ${githubToken}` } : {}),
-      },
-      signal: AbortSignal.timeout(7000),
-    },
-  );
-  if (!response.ok) {
-    // Never fail the build over this, but do say so out loud: quietly shipping
-    // an empty directory is worse than a loud warning.
-    console.warn(
-      `GitHub repo lookup returned ${response.status} — directory will list local archives only.`,
-    );
-  }
-  if (response.ok) {
-    const repos = (await response.json()) as Repo[];
-    repoProjects = repos
-      .filter((repo) => !repo.fork && !repo.archived && repo.name)
-      .map((repo) => {
-        // Prefer a live homepage, unless it is this site (avoids framing
-        // ourselves) — then link to the source.
-        const homepage: string | null = repo.homepage || null;
-        const url =
-          homepage && !/tonykl\.com/i.test(homepage) ? homepage : repo.html_url;
-        const pushed = String(repo.pushed_at ?? '').slice(0, 10);
-        return {
-          id: String(repo.id),
-          title: repo.name,
-          description: repo.description
-            ? `${repo.description} — pushed ${pushed}`
-            : `Public repository, last pushed ${pushed}`,
-          url,
-          ext: '.url',
-          tag: (repo.language as string) || 'CODE',
-        };
-      });
-  }
-} catch (error) {
-  console.warn('GitHub repo lookup failed, continuing without:', error);
-}
-
-// Build-time fallback stamp. The client replaces it with the visitor's actual
-// previous session (see initTerminal) — a static site can't know that at build.
-const builtAt = new Date().toISOString();
-const lastLogin = new Date(builtAt).toUTCString().replace('GMT', 'UTC').toUpperCase();
-
-// Short commit stamp for `status`. Builds happen locally, so git is available;
-// fall back to 'dev' when it isn't (tarball, CI without checkout).
-let buildSha = 'dev';
-try {
-  buildSha = execSync('git rev-parse --short HEAD', { encoding: 'utf8' }).trim();
-} catch {
-  /* ignore */
-}
----
-
-<Layout>
-  <TerminalHeader />
-
-  <div class="flex flex-col md:flex-row flex-1 overflow-hidden relative min-h-0">
-    <TerminalSidebar notionConnected={notionConnected} />
-
-    <main
-      id="terminal-output"
-      class="flex-1 min-h-0 overflow-y-auto p-4 md:p-6 flex flex-col gap-4 font-body relative z-30"
-    >
-      <WelcomeBanner lastLogin={lastLogin} />
-
-      <div
-        id="history-container"
-        role="log"
-        aria-live="polite"
-        aria-atomic="false"
-        aria-label="Terminal output"
-        class="space-y-4"
-      >
-      </div>
-    </main>
-
-    <aside
-      id="log-pane"
-      aria-label="Live system log feed"
-      class="w-full md:w-[260px] lg:w-[320px] max-h-[35vh] md:max-h-none md:shrink-0"
-      hidden
-    >
-      <div class="log-header">
-        <span>/var/log/firefly.log</span>
-        <span aria-hidden="true">●●●</span>
-      </div>
-      <div id="log-stream" class="log-stream"></div>
-    </aside>
-  </div>
-
-  <TerminalFooter />
-</Layout>
-
-<script>
-  import { initTerminal } from '../scripts/terminal';
-  const root = document.getElementById('cmd-input');
-  if (root) {
-    const dataEl = document.getElementById('terminal-data');
-    const data = dataEl?.textContent
-      ? JSON.parse(dataEl.textContent)
-      : { notionProjects: [], notionConnected: false };
-    initTerminal(data);
-  }
-</script>
-
-<script
-  id="terminal-data"
-  type="application/json"
-  is:inline
-  set:html={JSON.stringify({
-    notionProjects: [...repoProjects, ...notionProjects],
-    notionConnected,
-    builtAt,
-    buildSha,
-  })}
-/>
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><meta name="description" content="Tony Khawaja-Lopez: security work across penetration testing, detection, operations and identity." /><title>Tony Khawaja-Lopez — Security in practice</title><link rel="icon" href="/favicon.svg" /></head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="mast"><a class="brand" href="#top">TKL<span> / SECURITY</span></a><nav aria-label="Main navigation"><a href="#experience">Experience</a><a href="#case-studies">Case Studies</a><a href="#certifications">Certifications</a><a href="#resume">Résumé ↗</a></nav></header>
+<main id="main">
+<section class="hero" id="top" aria-labelledby="hero-title">
+<div class="hero-meta"><span>PORTFOLIO / TONY KHAWAJA-LOPEZ</span><span>FIELD NOTES &nbsp; · &nbsp; 01—04</span></div>
+<div class="hero-grid"><div class="hero-copy"><p class="eyebrow">INFORMATION SECURITY &nbsp; / &nbsp; RED TEAM</p><h1 id="hero-title">Security<br /><em>in practice.</em></h1><p class="lede">Building a testing workflow from the first scope to the final retest.</p><p class="intro">I’m Tony Khawaja-Lopez. At Point32Health, I built the internal penetration-testing workflow as the sole red-team practitioner—connecting disciplined testing with clear communication and remediation.</p><a class="text-link" href="#experience">OPEN THE FILE <span aria-hidden="true">↘</span></a></div>
+<a class="file-card" href="#case-studies" aria-label="Open case studies, beginning with healthcare web application assessment"><span class="file-tab">CASE FILE &nbsp; 01 / 02 ↗</span><div class="file-top"><span>SELECTED WORK</span><span>ASSESSMENT / 01</span></div><svg class="engraving" viewBox="0 0 500 360" role="img" aria-label="Engraved illustration of a hand pulling a case-file tab">
+<defs><pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(32)"><path d="M0 0V8" stroke="#1b1511" stroke-width="1" /></pattern></defs>
+<path d="M38 115 L306 115 L306 68 L449 68 L449 304 L38 304 Z" fill="#e8ddc5" stroke="#1b1511" stroke-width="3" /><path d="M48 126 H432 M48 136 H432 M48 147 H236 M48 284 H432" fill="none" stroke="#1b1511" stroke-width="1.5" /><path d="M315 78 H438 V110 H315 Z" fill="#d32f27" stroke="#1b1511" stroke-width="2" /><path d="M322 86 H420 M322 94 H410 M322 102 H398" stroke="#1b1511" stroke-width="1" />
+<path d="M2 293 C50 274 76 252 105 228 C125 211 141 194 153 178 C161 168 172 158 182 163 C190 167 189 177 185 185 L174 205 C190 193 210 176 229 163 C237 157 247 157 251 163 C255 169 252 177 245 183 L215 211 C232 199 249 190 264 183 C273 179 282 181 284 188 C286 195 281 200 274 204 L242 226 C256 221 269 216 280 214 C290 213 297 217 296 224 C295 232 287 235 278 239 L233 260 C212 270 195 285 178 301 L128 340 L2 352 Z" fill="#f6eedc" stroke="#1b1511" stroke-width="4" stroke-linejoin="round" />
+<path d="M2 315 C49 297 83 277 115 253 M2 327 C52 311 90 290 123 263 M3 339 C57 323 92 302 131 275 M43 310 C78 296 101 282 127 259 M151 219 C174 211 195 197 211 184 M163 231 C185 225 208 211 228 194 M177 244 C199 238 222 223 245 212 M188 257 C210 251 231 238 256 229 M153 178 C156 172 162 166 168 168 M177 302 C159 301 147 296 137 287 M104 228 C112 237 119 241 128 242" fill="none" stroke="#1b1511" stroke-width="1.6" stroke-linecap="round" />
+<path d="M5 340 C53 325 96 302 135 275 L160 293 L126 338 L4 351 Z" fill="url(#hatch)" opacity=".65" /><circle cx="400" cy="252" r="28" fill="none" stroke="#1b1511" stroke-width="2" /><path d="M380 252 H420 M400 232 V272" stroke="#1b1511" stroke-width="1" />
+</svg><div class="file-bottom"><span>HEALTHCARE WEB<br />APPLICATION</span><strong>01</strong></div><span class="file-caption">Pull the tab to read the case studies ↗</span></a></div>
+<div class="hero-foot"><span>SCOPING → REPORTING → RETESTING</span><span>SCROLL TO INVESTIGATE ↓</span></div></section>
+<section class="section experience" id="experience"><div class="section-heading"><p class="eyebrow">01 / THE WORK</p><h2>Experience<span class="dot">.</span></h2><p>From setting the terms of an engagement to helping teams act on what testing reveals.</p></div>
+<div class="feature"><div class="feature-label"><span>POINT32HEALTH</span><span>RED TEAM / PROGRAM DEVELOPMENT</span></div><div><h3>Building the workflow</h3><p class="large">As the sole red-team practitioner, I built the internal penetration-testing workflow: scoping, rules of engagement, testing standards, reporting and retesting.</p><p>I also developed a draft program mandate, maturity baseline and first-year roadmap covering governance, engagement intake and measures of success. These are planning materials—not claims of approval, rollout or program outcomes.</p><div class="steps" aria-label="Workflow stages"><span>01 Scope</span><span>02 Engage</span><span>03 Test</span><span>04 Report</span><span>05 Retest</span></div></div></div>
+<div class="timeline"><article><p class="eyebrow">NOV 2022—PRESENT</p><h3>Point32Health /<br />Tufts Health Plan</h3><p>Penetration testing, security operations and identity security. Partnered with threat management to validate Microsoft Sentinel and Defender detection coverage, identify gaps and tune alerts. Investigated incidents and worked on vulnerability remediation, credential rotation and identity automation.</p></article><article><p class="eyebrow">APR—NOV 2022</p><h3>AllianceBernstein</h3><p>SOC Analyst I. Correlated Splunk alerts with endpoint telemetry, investigated incidents, documented root cause and impact, and supported security control reviews.</p></article><article><p class="eyebrow">APR 2021—APR 2022</p><h3>Care Security Systems</h3><p>Security Engineer. Deployed and hardened security infrastructure and resolved network and server security issues.</p></article></div></section>
+<section class="section cases" id="case-studies"><div class="section-heading"><p class="eyebrow">02 / SELECTED ASSESSMENTS</p><h2>Case studies<span class="dot">.</span></h2><p>Two short accounts of ownership, communication and validation—without engagement artifacts or sensitive findings.</p></div>
+<div class="case-grid"><article class="case"><div class="case-head"><span>CASE FILE / 01</span><span>APPLICATION SECURITY</span></div><h3>Healthcare web<br /><em>application</em></h3><p class="case-summary">An assessment led from testing through remediation validation.</p><dl><div><dt>OWNED</dt><dd>Led the web application penetration test and coordinated remediation with development and infrastructure teams.</dd></div><div><dt>COMMUNICATED</dt><dd>Presented findings to leadership and worked with the teams responsible for fixes.</dd></div><div><dt>VALIDATED</dt><dd>Verified remediation through retesting.</dd></div></dl><div class="case-index">01 <span> / &nbsp; HEALTHCARE</span></div></article>
+<article class="case"><div class="case-head"><span>CASE FILE / 02</span><span>APPLICATION SECURITY</span></div><h3>Internal AI<br /><em>application</em></h3><p class="case-summary">An internal application security assessment, from structured reporting to retest.</p><dl><div><dt>OWNED</dt><dd>Led the assessment of an internal AI application.</dd></div><div><dt>COMMUNICATED</dt><dd>Delivered a formal report and an executive debrief.</dd></div><div><dt>VALIDATED</dt><dd>Retested to validate remediation.</dd></div></dl><div class="case-index">02 <span> / &nbsp; AI APPLICATION</span></div></article></div></section>
+<section class="section certs" id="certifications"><div class="section-heading"><p class="eyebrow">03 / CREDENTIALS</p><h2>Certifications<span class="dot">.</span></h2><p>A foundation in practical testing, security and networking.</p></div><div class="cert-list"><div><span>01</span><h3>PNPT</h3><p>Practical Network Penetration Tester<br />TCM Security</p></div><div><span>02</span><h3>Security+</h3><p>CompTIA</p></div><div><span>03</span><h3>CCNA</h3><p>Cisco</p></div></div></section>
+<section class="section resume" id="resume"><p class="eyebrow">04 / TAKE THE FILE WITH YOU</p><div class="resume-grid"><h2>Résumé<span class="dot">.</span></h2><div><p class="large">A concise record of the work, experience and credentials.</p><a class="button" href="/tony-khawaja-lopez-resume.pdf">DOWNLOAD RÉSUMÉ PDF <span aria-hidden="true">↗</span></a><p class="resume-note">Connect via <a href="https://www.linkedin.com/in/techtony/">LinkedIn</a> or find me on <a href="https://github.com/TBLopez">GitHub</a>.</p></div></div></section>
+</main><footer><span>TONY KHAWAJA-LOPEZ &nbsp; / &nbsp; SECURITY</span><a href="#top">BACK TO TOP ↑</a><span>TONYKL.COM</span></footer>
+<style is:global>
+:root{--ink:#1d1713;--paper:#f4ead6;--red:#e64d3c;--line:#35241c}*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--paper);color:var(--ink);font:17px/1.55 Arial,Helvetica,sans-serif}a{color:inherit}a:focus-visible{outline:3px solid currentColor;outline-offset:5px}h1,h2,h3,p{margin-top:0}h1,h2,h3{font-family:Georgia,'Times New Roman',serif;letter-spacing:-.045em;line-height:.95}h1 em,h3 em{font-weight:normal}p{max-width:68ch}.skip{position:absolute;top:-10rem;left:1rem;z-index:10;background:var(--paper);padding:1rem}.skip:focus{top:1rem}.eyebrow,.hero-meta,.hero-foot,.file-top,.file-tab,.file-bottom,.file-caption,.feature-label,.steps,.case-head,dt,.case-index span,footer,.button,.text-link,.mast{font:700 11px/1.3 'Courier New',monospace;letter-spacing:.08em}
+.mast{background:var(--red);display:flex;justify-content:space-between;align-items:center;gap:2rem;padding:20px 4.5%;border-bottom:2px solid var(--ink)}.brand{text-decoration:none;font-size:18px;font-weight:900;white-space:nowrap}.brand span{font-size:10px}.mast nav{display:flex;gap:clamp(1rem,3vw,3rem);flex-wrap:wrap}.mast nav a{text-decoration:none;border-bottom:1px solid transparent;padding:6px 0}.mast nav a:hover{border-color:currentColor}
+.hero{background:var(--red);padding:0 4.5% 24px}.hero-meta,.hero-foot{display:flex;justify-content:space-between;gap:1rem;padding:16px 0;border-bottom:1px solid var(--ink)}.hero-foot{border-top:1px solid var(--ink);border-bottom:0;margin-top:4rem}.hero-grid{display:grid;grid-template-columns:1.15fr .85fr;gap:4vw;align-items:center;padding:5.5rem 0 2rem}.hero-copy h1{font-size:clamp(72px,9.3vw,150px);margin:1.3rem 0 2rem}.hero-copy h1 em{color:var(--paper)}.lede{font:italic clamp(23px,2.5vw,35px)/1.15 Georgia,serif;max-width:19em}.intro{max-width:34em}.text-link{display:inline-flex;gap:3rem;align-items:center;text-decoration:none;border-bottom:2px solid;padding:12px 0}.text-link span{font-size:22px}
+.file-card{display:block;position:relative;background:var(--paper);color:var(--ink);text-decoration:none;border:2px solid var(--ink);padding:20px;max-width:540px;box-shadow:12px 12px 0 rgba(29,23,19,.55);transform:rotate(1.5deg)}.file-card:hover{transform:rotate(0deg)}.file-tab{position:absolute;right:25px;top:-34px;background:var(--paper);border:2px solid var(--ink);border-bottom:0;padding:9px 15px}.file-top,.file-bottom{display:flex;justify-content:space-between;gap:1rem;border-bottom:1px solid;padding-bottom:10px}.engraving{display:block;width:100%;height:auto;margin:14px 0}.file-bottom{align-items:end;border-top:1px solid;border-bottom:0;padding:14px 0}.file-bottom strong{font:normal 64px/.8 Georgia,serif}.file-caption{display:block;border-top:1px solid;padding-top:12px}
+.section{padding:clamp(70px,9vw,140px) 4.5%}.section-heading{display:grid;grid-template-columns:1fr 2fr 1fr;gap:2rem;align-items:start;border-bottom:2px solid;padding-bottom:2rem;margin-bottom:3rem}.section-heading h2,.resume h2{font-size:clamp(56px,7.5vw,120px);margin:0}.section-heading>p:last-child{font:italic 21px/1.35 Georgia,serif}.dot{color:var(--red)}.feature{display:grid;grid-template-columns:1fr 3fr;gap:3rem;border-bottom:2px solid;padding:2rem 0 4rem}.feature-label{display:flex;flex-direction:column;gap:1rem}.feature h3{font-size:clamp(40px,5vw,72px);margin-bottom:1.5rem}.large{font:normal clamp(23px,2.6vw,34px)/1.25 Georgia,serif;max-width:33em}.steps{display:flex;flex-wrap:wrap;gap:0;margin-top:2.5rem;border-top:1px solid}.steps span{padding:15px 18px 15px 0;margin-right:18px;border-bottom:1px solid}
+.timeline{display:grid;grid-template-columns:repeat(3,1fr);gap:2rem;padding-top:3rem}.timeline article{border-top:1px solid;padding-top:1rem}.timeline h3{font-size:32px;line-height:1.05;margin:1.7rem 0}.timeline p:last-child{font-size:15px}.cases{background:var(--red)}.cases .dot{color:var(--paper)}.case-grid{display:grid;grid-template-columns:1fr 1fr;gap:2rem}.case{background:var(--paper);border:2px solid var(--ink);padding:clamp(24px,3vw,48px);box-shadow:8px 8px 0 var(--ink);display:flex;flex-direction:column}.case-head{display:flex;justify-content:space-between;gap:1rem;border-bottom:1px solid;padding-bottom:14px}.case h3{font-size:clamp(44px,5vw,72px);margin:3rem 0 1.5rem}.case-summary{font:italic 22px/1.3 Georgia,serif}.case dl{margin:2rem 0;flex:1}.case dl div{display:grid;grid-template-columns:120px 1fr;gap:1rem;border-top:1px solid;padding:16px 0}.case dd{margin:0;font-size:16px}.case-index{font:normal 64px/.8 Georgia,serif;border-top:2px solid;padding-top:20px}.case-index span{vertical-align:middle}
+.certs{background:var(--ink);color:var(--paper)}.certs .dot{color:var(--red)}.cert-list>div{display:grid;grid-template-columns:1fr 2fr 1fr;gap:2rem;align-items:center;border-bottom:1px solid;padding:1.8rem 0}.cert-list span{font:700 12px 'Courier New',monospace}.cert-list h3{font-size:clamp(40px,5vw,70px);margin:0}.cert-list p{margin:0}.resume-grid{display:grid;grid-template-columns:1fr 1fr;gap:3rem;margin-top:2rem}.button{display:inline-flex;justify-content:space-between;gap:3rem;align-items:center;background:var(--ink);color:var(--paper);padding:20px 24px;text-decoration:none}.button:hover{background:var(--red);color:var(--ink)}.button span{font-size:20px}.resume-note{margin-top:2rem}footer{background:var(--red);border-top:2px solid;display:flex;justify-content:space-between;gap:1rem;padding:24px 4.5%}
+@media(max-width:800px){.mast{align-items:start;flex-direction:column;gap:1rem}.mast nav{gap:1rem 1.5rem}.hero-grid{grid-template-columns:1fr;padding:4rem 0 1rem}.hero-copy h1{font-size:clamp(64px,14vw,108px)}.file-card{margin:3rem 12px 0 0;max-width:560px}.section-heading{grid-template-columns:1fr;gap:.5rem}.section-heading>p:last-child{margin-bottom:0}.feature{grid-template-columns:1fr;gap:1.5rem}.timeline{grid-template-columns:1fr;gap:1rem}.timeline article{padding-top:1.5rem}.case-grid{grid-template-columns:1fr}.cert-list>div{grid-template-columns:40px 1fr;gap:1rem}.cert-list p{grid-column:2}.resume-grid{grid-template-columns:1fr}.hero-meta span:last-child,.hero-foot span:first-child{display:none}footer{flex-wrap:wrap}}
+@media(max-width:430px){body{font-size:16px}.mast,.hero,.section,footer{padding-left:20px;padding-right:20px}.mast nav{font-size:10px}.hero-copy h1{font-size:clamp(58px,15vw,72px)}.case dl div{grid-template-columns:1fr;gap:.4rem}.file-card{padding:14px}.section-heading h2,.resume h2{font-size:clamp(48px,13vw,60px)}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}.file-card{transition:none}}
+@media(max-width:800px){.mast nav{font-size:13px;gap:0 1rem}.mast nav a{display:inline-block;padding:15px 0}}@media(max-width:430px){.mast nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%}}
+</style></body></html>
